@@ -2,50 +2,127 @@
 Payment Provider Factory.
 
 Berdasarkan PAYMENT_PROVIDER di .env, return provider yang aktif.
-Supported: "tripay", "pakasir", "gopay"
-Supported: "tripay", "pakasir", "gopay", "gopay_web"
+Supported: "janspayment", "shopeepay_web", "gopay_web", "pakasir", "tripay", "gopay"
 """
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Optional
 
 from config import settings
 from .base import PaymentProvider
-from .pakasir import PakasirProvider
 from .gopay_web import GoPayWebProvider
+from .janspayment import JansPaymentProvider
+from .shopeepay_web import ShopeePayWebProvider
 
 logger = logging.getLogger(__name__)
 
 _provider: Optional[PaymentProvider] = None
+_janspayment_provider: Optional[JansPaymentProvider] = None
+_shopeepay_provider: Optional[ShopeePayWebProvider] = None
+
+
+def _persist_env_key(key: str, value: str) -> None:
+    """Persist runtime setting to .env if file exists."""
+    try:
+        import dotenv
+
+        env_path = Path(".env")
+        if env_path.exists():
+            dotenv.set_key(env_path, key, value)
+            logger.info("[payment] ✅ %s updated in .env", key)
+        else:
+            logger.warning("[payment] .env file not found, runtime setting applied only.")
+    except Exception as e:
+        logger.error("[payment] Failed to write %s to .env: %s", key, e)
 
 
 def get_active_provider_name() -> str:
     """Get the name of the currently active provider."""
-    # Use global variable if set, otherwise fallback to settings
-    return getattr(settings, "_RUNTIME_PAYMENT_PROVIDER", getattr(settings, "PAYMENT_PROVIDER", "tripay")).lower()
+    return getattr(
+        settings,
+        "_RUNTIME_PAYMENT_PROVIDER",
+        getattr(settings, "PAYMENT_PROVIDER", "tripay"),
+    ).lower()
 
-def set_active_provider(name: str):
+
+def set_active_provider(name: str) -> None:
     """Set the active payment provider at runtime and save to .env."""
     global _provider
-    # 1. Update in-memory setting so it applies immediately
-    setattr(settings, "_RUNTIME_PAYMENT_PROVIDER", name)
-    # 2. Reset the cached singleton provider so it's re-initialized
+    normalized = name.strip().lower()
+    setattr(settings, "_RUNTIME_PAYMENT_PROVIDER", normalized)
+    setattr(settings, "PAYMENT_PROVIDER", normalized)
     _provider = None
-    
-    # 3. Write to .env to persist across restarts
-    try:
-        import dotenv
-        from pathlib import Path
-        
-        env_path = Path(".env")
-        if env_path.exists():
-            dotenv.set_key(env_path, "PAYMENT_PROVIDER", name)
-            logger.info("[payment] ✅ PAYMENT_PROVIDER updated to '%s' in .env", name)
-        else:
-            logger.warning("[payment] .env file not found, runtime setting applied only.")
-    except Exception as e:
-        logger.error("[payment] Failed to write to .env: %s", e)
+    _persist_env_key("PAYMENT_PROVIDER", normalized)
+
+
+def set_janspayment_api_key(api_key: str) -> None:
+    """Update JansPayment API key at runtime and persist to .env."""
+    global _provider, _janspayment_provider
+    cleaned = api_key.strip()
+    setattr(settings, "_RUNTIME_JANSPAYMENT_API_KEY", cleaned)
+    setattr(settings, "JANSPAYMENT_API_KEY", cleaned)
+    _janspayment_provider = None
+    if get_active_provider_name() == "janspayment":
+        _provider = None
+    _persist_env_key("JANSPAYMENT_API_KEY", cleaned)
+
+
+def set_shopeepay_cookie(cookie: str) -> None:
+    """Update ShopeePay cookie at runtime and persist to .env."""
+    global _provider, _shopeepay_provider
+    cleaned = cookie.strip()
+    setattr(settings, "_RUNTIME_SHOPEEPAY_COOKIE", cleaned)
+    setattr(settings, "SHOPEEPAY_COOKIE", cleaned)
+    _persist_env_key("SHOPEEPAY_COOKIE", cleaned)
+
+
+def get_janspayment_provider() -> Optional[JansPaymentProvider]:
+    """Get singleton JansPaymentProvider (auto re-init if API key or base URL changed)."""
+    global _janspayment_provider
+
+    base_url = getattr(settings, "JANSPAYMENT_BASE_URL", "https://janspayment.com") or "https://janspayment.com"
+    api_key = getattr(
+        settings,
+        "_RUNTIME_JANSPAYMENT_API_KEY",
+        getattr(settings, "JANSPAYMENT_API_KEY", ""),
+    )
+    webhook_secret = getattr(settings, "JANSPAYMENT_WEBHOOK_SECRET", "")
+    callback_url = getattr(settings, "JANSPAYMENT_CALLBACK_URL", "")
+
+    if not api_key:
+        logger.warning("[payment] JansPayment belum di-configure (JANSPAYMENT_API_KEY kosong)")
+        _janspayment_provider = None
+        return None
+
+    if (
+        _janspayment_provider is not None
+        and _janspayment_provider.api_key == api_key
+        and _janspayment_provider.base_url == base_url.rstrip("/")
+        and _janspayment_provider.webhook_secret == webhook_secret
+        and _janspayment_provider.callback_url == callback_url
+    ):
+        return _janspayment_provider
+
+    _janspayment_provider = JansPaymentProvider(
+        base_url=base_url,
+        api_key=api_key,
+        webhook_secret=webhook_secret,
+        callback_url=callback_url,
+    )
+    logger.info("[payment] ✅ JansPaymentProvider initialized (base_url=%s)", base_url)
+    return _janspayment_provider
+
+
+def get_shopeepay_provider() -> ShopeePayWebProvider:
+    """Get singleton ShopeePayWebProvider."""
+    global _shopeepay_provider
+    if _shopeepay_provider is None:
+        _shopeepay_provider = ShopeePayWebProvider()
+        logger.info("[payment] ✅ ShopeePayWebProvider initialized")
+    return _shopeepay_provider
+
 
 def get_active_provider() -> Optional[PaymentProvider]:
     """Get singleton payment provider berdasarkan config.
@@ -55,10 +132,17 @@ def get_active_provider() -> Optional[PaymentProvider]:
     """
     global _provider
 
-    if _provider is not None:
+    provider_name = get_active_provider_name()
+
+    if provider_name == "janspayment":
+        _provider = get_janspayment_provider()
+        return _provider
+    if provider_name == "shopeepay_web":
+        _provider = get_shopeepay_provider()
         return _provider
 
-    provider_name = get_active_provider_name()
+    if _provider is not None:
+        return _provider
 
     if provider_name == "pakasir":
         _provider = _init_pakasir()

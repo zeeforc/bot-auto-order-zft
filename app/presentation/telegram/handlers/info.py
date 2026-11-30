@@ -156,6 +156,9 @@ async def _find_order_by_partial_id(order_id_partial: str, user_id: int):
                         variant_id=row.get("variant_id"),
                         quantity=row["quantity"],
                         total_price=row["total_price"],
+                        payable_amount=row["payable_amount"] if "payable_amount" in row else None,
+                        price_offset=row["price_offset"] if "price_offset" in row and row["price_offset"] is not None else 0,
+                        expires_at=row["expires_at"] if "expires_at" in row else None,
                         status=row["status"],
                         payment_method=row["payment_method"],
                         payment_ref=row["payment_ref"],
@@ -201,6 +204,21 @@ async def cmd_cancel(message: Message):
     success = await order_repo.update_status(order.id, "cancelled")
 
     if success:
+        if order.payment_method == "shopeepay":
+            try:
+                from app.application.services.factory import get_order_service
+                order_svc = await get_order_service()
+                await order_svc.release_shopeepay_lock(order.id)
+            except Exception as e:
+                logger.error("[cancel] Failed to release shopeepay lock %s: %s", order.id, e)
+        elif order.payment_method == "gopay":
+            try:
+                from app.application.services.factory import get_order_service
+                order_svc = await get_order_service()
+                order_svc.release_payment_lock(order.total_price)
+            except Exception:
+                pass
+
         product_repo = await get_product_repository()
         product = await product_repo.get_by_id(order.product_id)
         product_name = product.name if product else "Unknown"

@@ -55,14 +55,15 @@ async def get_deposit_service() -> DepositService:
         return _deposit_service
 
     from app.infrastructure.database.factory import get_user_repository
-    from config.settings import PAYMENT_PROVIDER
+    from app.infrastructure.payment.factory import get_active_provider_name
 
     user_repo = await get_user_repository()
+    provider_name = get_active_provider_name()
 
     # Jika pakai Tripay, inject TripayClient langsung (legacy path)
-    # Jika pakai Pakasir/lainnya, set None → deposit_service akan pakai generic provider
+    # Jika pakai provider lain, set None → deposit_service akan pakai get_active_provider()
     payment_gateway = None
-    if PAYMENT_PROVIDER == "tripay":
+    if provider_name == "tripay":
         from app.infrastructure.payment.tripay import get_tripay_client
         payment_gateway = get_tripay_client()
 
@@ -71,7 +72,7 @@ async def get_deposit_service() -> DepositService:
         payment_gateway=payment_gateway,
     )
 
-    mode = f"generic ({PAYMENT_PROVIDER})" if payment_gateway is None else "Tripay (direct)"
+    mode = f"generic ({provider_name})" if payment_gateway is None else "Tripay (direct)"
     logger.info("✅ DepositService initialized (mode=%s)", mode)
     return _deposit_service
 

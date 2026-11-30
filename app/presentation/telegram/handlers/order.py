@@ -308,8 +308,10 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
     if method_raw == "qris":
         from app.infrastructure.payment.factory import get_active_provider_name
         provider_name = get_active_provider_name()
-        if provider_name == "gopay_web":
+        if provider_name in ("gopay_web", "gopay"):
             method = "gopay"
+        elif provider_name == "shopeepay_web":
+            method = "shopeepay"
         else:
             method = "now"
     else:
@@ -550,6 +552,15 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
             )
 
             if payment.success:
+                # Save gateway reference to orders.payment_ref
+                if payment.reference:
+                    try:
+                        from app.infrastructure.database.factory import get_order_repository
+                        order_repo = await get_order_repository()
+                        await order_repo.update_payment_ref(result.order.id, payment.reference)
+                    except Exception as e:
+                        logger.warning("[order] Failed to save payment_ref: %s", e)
+
                 # Success - show payment info
                 fee = payment.fee
                 total_pay = payment.total_amount
@@ -563,7 +574,7 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
                 now = datetime.now(wib)
                 expired_at = now + timedelta(seconds=QRIS_EXPIRE_SECONDS)
                 jam_str = now.strftime("%d %b %Y pukul %H:%M")
-                expired_str = expired_at.strftime("%Y-%m-%d %H:%M:%S")
+                expired_str = payment.expired_at or expired_at.strftime("%Y-%m-%d %H:%M:%S")
 
                 # Build caption — hide fee line if 0
                 caption_qris = (
@@ -578,7 +589,7 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
                 if _voucher_discount > 0:
                     caption_qris += f"│ • Voucher     : {_voucher_code} (-Rp {_voucher_discount:,})\n"
                 if fee > 0:
-                    caption_qris += f"│ • Fee         : Rp {fee:,}\n"
+                    caption_qris += f"│ • Fee + Unik  : Rp {fee:,}\n"
                 caption_qris += (
                     f"│ • Note        : {note}\n"
                     f"│ • <b>Total Bayar : Rp {total_pay:,}</b>\n"
@@ -594,9 +605,12 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
                     f"╰──────────────────────────────────"
                 )
 
-                # Cancel button
+                # Action buttons
                 cancel_kb = InlineKeyboardBuilder()
+                if hasattr(provider, "check_payment_detail") or hasattr(provider, "check_payment_status"):
+                    cancel_kb.button(text="🔄 Cek Pembayaran", callback_data=f"qris:check:{result.order.id}")
                 cancel_kb.button(text="❌ Batalkan Pembayaran", callback_data=f"qris:cancel:{result.order.id}")
+                cancel_kb.adjust(1)
 
                 try:
                     if _is_valid_qris_string(qr_string):
@@ -646,6 +660,13 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
                 asyncio.create_task(
                     _auto_expire_qris(callback.bot, qris_msg, result.order.id)
                 )
+
+                # Spawn JansPayment fallback auto-poller if supported
+                if hasattr(provider, "check_payment_detail") and reference:
+                    from app.presentation.web.janspayment_callback import poll_janspayment_order
+                    asyncio.create_task(
+                        poll_janspayment_order(callback.bot, result.order.id, reference, qris_msg)
+                    )
             else:
                 # Payment provider error - show fallback
                 logger.error("[order] Payment error: %s", payment.error)
@@ -859,6 +880,168 @@ async def execute_order(callback: CallbackQuery, state: FSMContext):
             _auto_check_gopay(callback.bot, result.order.id, final_amount, order_service, callback)
         )
 
+    # CASE 4: BAYAR VIA SHOPEEPAY STATIC QRIS (Slot Lock + Dynamic Round-Offset)
+    elif method == "shopeepay":
+        static_qris = getattr(
+            settings,
+            "_RUNTIME_SHOPEEPAY_STATIC_QRIS",
+            getattr(settings, "SHOPEEPAY_STATIC_QRIS", ""),
+        )
+        if not static_qris:
+            await callback.message.answer(
+                "⚠️ ShopeePay QRIS belum dikonfigurasi.\n\n"
+                "Admin perlu mengisi <code>SHOPEEPAY_STATIC_QRIS</code> di .env terlebih dahulu."
+            )
+            await callback.answer()
+            return
+
+        price = product_data["price"]
+        wholesale = product_data.get("wholesale", int(price * 0.9))
+        price_per_item = wholesale if qty >= 200 else price
+
+        result = await order_service.create_shopeepay_order(
+            user_id=callback.from_user.id,
+            product_id=product_id,
+            quantity=qty,
+            variant_id=product_data.get("variant_id"),
+            unit_price=price_per_item,
+            discount=_voucher_discount,
+        )
+
+        if not result.success or not result.order:
+            await callback.message.answer(f"⚠️ {result.error_message}")
+            await callback.answer()
+            return
+
+        order = result.order
+        payable_amount = order.effective_payable_amount
+
+        from app.infrastructure.payment.factory import get_shopeepay_provider
+        from app.infrastructure.payment.qris_utils import generate_qr_bytes
+        from app.infrastructure.payment.slot_allocator import describe_offset
+        from app.infrastructure.payment.shopeepay_poller import ensure_poller_running
+
+        sp_provider = get_shopeepay_provider()
+        payment = await sp_provider.create_payment(
+            order_id=order.id,
+            amount=payable_amount,
+            product_name=product_data["name"],
+            user_id=callback.from_user.id,
+        )
+
+        if not payment.success or not payment.qr_string:
+            try:
+                from app.infrastructure.database.factory import get_order_repository
+                order_repo = await get_order_repository()
+                await order_repo.update_status(order.id, "cancelled")
+            except Exception:
+                pass
+            await order_service.release_shopeepay_lock(order.id)
+            await callback.message.answer(
+                f"❌ Gagal generate QRIS ShopeePay.\n\nError: {payment.error or 'Unknown'}"
+            )
+            await callback.answer()
+            return
+
+        try:
+            qr_bytes = generate_qr_bytes(payment.qr_string)
+        except Exception as e:
+            logger.error("[order] ShopeePay QR PNG generation error: %s", e)
+            try:
+                from app.infrastructure.database.factory import get_order_repository
+                order_repo = await get_order_repository()
+                await order_repo.update_status(order.id, "cancelled")
+            except Exception:
+                pass
+            await order_service.release_shopeepay_lock(order.id)
+            await callback.message.answer(f"❌ Gagal membuat gambar QRIS: {e}")
+            await callback.answer()
+            return
+
+        from datetime import timezone
+        wib = timezone(timedelta(hours=7))
+        now_wib = datetime.now(wib)
+        lock_minutes = int(getattr(settings, "SHOPEEPAY_LOCK_MINUTES", 5))
+        lock_seconds = lock_minutes * 60
+        if order.expires_at is not None:
+            exp_dt = order.expires_at
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            exp_wib = exp_dt.astimezone(wib)
+        else:
+            exp_wib = now_wib + timedelta(seconds=lock_seconds)
+
+        jam_str = now_wib.strftime("%d %b %Y pukul %H:%M")
+        expired_str = exp_wib.strftime("%Y-%m-%d %H:%M:%S WIB")
+        offset_label, offset_val = describe_offset(order.price_offset)
+
+        caption_sp = (
+            f"╭─────{{ ⏳ TRANSAKSI PENDING }}─────\n"
+            f"│\n"
+            f"│ • ID Payment  : <code>{order.id[:8]}</code>\n"
+            f"│ • Service     : 🟠 ShopeePay QRIS\n"
+            f"│ • Produk      : {product_data['name']}\n"
+            f"│ • Harga/Unit  : Rp {price_per_item:,}\n"
+            f"│ • Jumlah      : {qty}\n"
+            f"│ • Harga Dasar : Rp {order.total_price:,}\n"
+        )
+        if _voucher_discount > 0:
+            caption_sp += f"│ • Voucher     : {_voucher_code} (-Rp {_voucher_discount:,})\n"
+        if order.price_offset != 0 and offset_label:
+            caption_sp += f"│ • {offset_label} : {offset_val}\n"
+        caption_sp += (
+            f"│ • Note        : {note}\n"
+            f"│ • <b>TOTAL BAYAR : Rp {payable_amount:,}</b>\n"
+            f"│ • Jam/Tanggal : {jam_str}\n"
+            f"│ • Bayar sblm  : {expired_str}\n"
+            f"│\n"
+            f"│ ⚠️ <b>BAYAR HARUS PAS Rp {payable_amount:,}</b>\n"
+            f"│ QRIS otomatis mengunci nominal.\n"
+            f"╰──────────────────────────────────"
+        )
+
+        action_kb = InlineKeyboardBuilder()
+        action_kb.button(text="🔄 Cek Pembayaran", callback_data=f"qris:check:{order.id}")
+        action_kb.button(text="❌ Batalkan Pembayaran", callback_data=f"qris:cancel:{order.id}")
+        action_kb.adjust(1)
+
+        try:
+            qr_photo = BufferedInputFile(qr_bytes, filename="shopeepay_qris.png")
+            qris_msg = await callback.message.answer_photo(
+                photo=qr_photo,
+                caption=caption_sp,
+                reply_markup=action_kb.as_markup(),
+            )
+        except Exception as e:
+            logger.error("[order] Failed to send ShopeePay QRIS photo: %s", e)
+            qris_msg = await callback.message.answer(
+                text=caption_sp,
+                reply_markup=action_kb.as_markup(),
+            )
+
+        from app.presentation.order_message_tracker import track as _track_msgs
+        flow_ids = list(_cleanup_msg_ids)
+        if _cleanup_product_msg_id:
+            flow_ids.append(_cleanup_product_msg_id)
+        flow_ids.append(callback.message.message_id)
+        flow_ids.append(qris_msg.message_id)
+        _track_msgs(order.id, callback.message.chat.id, flow_ids)
+
+        if _voucher_id and _voucher_discount > 0:
+            try:
+                from app.application.services.factory import get_voucher_service
+                from app.presentation.telegram.handlers.voucher import clear_user_voucher
+                voucher_svc = await get_voucher_service()
+                await voucher_svc.apply_voucher(_voucher_id, callback.from_user.id, order.id)
+                clear_user_voucher(callback.from_user.id)
+            except Exception as e:
+                logger.error("[order] Failed to apply voucher (ShopeePay): %s", e)
+
+        asyncio.create_task(
+            _auto_expire_qris(callback.bot, qris_msg, order.id, expire_seconds=lock_seconds)
+        )
+        ensure_poller_running()
+
     await callback.answer()
 
 
@@ -899,49 +1082,100 @@ async def cancel_order(callback: CallbackQuery, state: FSMContext):
 # --- CHECK QRIS PAYMENT ---
 @router.callback_query(F.data.startswith("qris:check:"))
 async def check_qris_payment(callback: CallbackQuery):
-    """Cek pembayaran secara manual ke GoBiz Web API."""
+    """Cek pembayaran secara manual (ShopeePay / JansPayment / GoPay Web)."""
     order_id = callback.data.split(":", 2)[2]
-    
+
     try:
         from app.infrastructure.database.factory import get_order_repository
-        from app.infrastructure.payment.factory import get_active_provider
-        
+        from app.infrastructure.payment.factory import get_active_provider, get_shopeepay_provider
+        from app.application.services.factory import get_order_service
+
         order_repo = await get_order_repository()
         order = await order_repo.get_by_id(order_id)
-        
+
         if not order:
             await callback.answer("Order tidak ditemukan.", show_alert=True)
             return
-            
+
         if order.status != "pending":
             await callback.answer(f"Order sudah {order.status}.", show_alert=True)
             return
 
+        # Branch 1: ShopeePay Static QRIS
+        if order.payment_method == "shopeepay":
+            from app.infrastructure.payment.shopeepay_poller import (
+                notify_admin_session_expired,
+                send_shopeepay_success_notification,
+            )
+
+            sp_provider = get_shopeepay_provider()
+            fetch_res = await sp_provider.fetch_recent_transactions()
+            if fetch_res.get("session_expired"):
+                await notify_admin_session_expired(fetch_res.get("error", ""))
+                await callback.answer(
+                    "⚠️ Sesi portal ShopeePay kedaluwarsa. Admin telah diberi tahu.",
+                    show_alert=True,
+                )
+                return
+
+            if not fetch_res.get("ok"):
+                await callback.answer("❌ Gagal mengecek transaksi ShopeePay. Coba lagi sebentar.", show_alert=True)
+                return
+
+            tx = sp_provider.match_transaction(
+                expected_amount=order.effective_payable_amount,
+                created_after=order.created_at,
+                transactions=fetch_res.get("transactions", []),
+            )
+            if tx:
+                sp_provider.mark_claimed(tx["tx_id"])
+                order_svc = await get_order_service()
+                paid_order = await order_svc.complete_shopeepay_order(order.id, payment_ref=tx["tx_id"])
+                if paid_order:
+                    await callback.answer("✅ Pembayaran berhasil terverifikasi!", show_alert=True)
+                    await send_shopeepay_success_notification(paid_order, bot=callback.bot)
+                    return
+
+            await callback.answer("❌ Pembayaran belum masuk. Tunggu sebentar dan coba lagi.", show_alert=True)
+            return
+
         provider = get_active_provider()
-        if not hasattr(provider, "check_payment_status"):
+
+        # Branch 2: JansPayment
+        if provider and hasattr(provider, "check_payment_detail"):
+            if not order.payment_ref:
+                await callback.answer("⚠️ Reference payment belum tersedia.", show_alert=True)
+                return
+
+            check_res = await provider.check_payment_detail(order.payment_ref)
+            if check_res.get("paid"):
+                from app.presentation.web.janspayment_callback import complete_and_notify_janspayment_order
+                await callback.answer("✅ Pembayaran berhasil terverifikasi!", show_alert=True)
+                await complete_and_notify_janspayment_order(callback.bot, order.id, order.payment_ref)
+                return
+            if check_res.get("expired") or check_res.get("cancelled"):
+                await order_repo.update_status(order.id, "cancelled")
+                await callback.answer("⏰ Pembayaran telah kedaluwarsa/dibatalkan.", show_alert=True)
+                return
+
+            await callback.answer("❌ Pembayaran belum masuk. Tunggu sebentar dan coba lagi.", show_alert=True)
+            return
+
+        # Branch 3: GoPay Web Gateway
+        if not provider or not hasattr(provider, "check_payment_status"):
             await callback.answer("Fitur cek otomatis tidak didukung oleh metode ini.", show_alert=True)
             return
-            
-        # Cek ke GoBiz Web API
-        # Nominal total yang harus dibayar ada di order.total_price
+
         is_paid = await provider.check_payment_status(
-            amount=order.total_price, 
-            created_after=order.created_at
+            amount=order.total_price,
+            created_after=order.created_at,
         )
-        
+
         if is_paid:
-            # Jika dibayar, kita jalankan logic success seperti di webhook
-            from app.application.services.factory import get_order_service
             order_svc = await get_order_service()
-            
-            # Kita panggil proses sukses via gopay webhook khusus
-            # Karena logic gopay webhook butuh amount untuk pencarian, kita sediakan
-            # Tapi karena kita sudah tahu order_id, kita langsung update status & kirim akun
-            
             success_order = await order_svc.process_gopay_webhook(order.total_price)
             if success_order:
                 await callback.answer("✅ Pembayaran berhasil terverifikasi!", show_alert=True)
-                # Cleanup messages
                 try:
                     from app.presentation.order_message_tracker import pop as _pop_track
                     tracked = _pop_track(str(order_id))
@@ -954,8 +1188,7 @@ async def check_qris_payment(callback: CallbackQuery):
                                 pass
                 except Exception:
                     pass
-                
-                # Kirim notifikasi sukses via send_gopay_success_notification
+
                 from app.presentation.web.gopay_callback import send_gopay_success_notification
                 await send_gopay_success_notification(success_order)
                 return
@@ -963,7 +1196,7 @@ async def check_qris_payment(callback: CallbackQuery):
                 await callback.answer("Gagal memproses penyelesaian order.", show_alert=True)
         else:
             await callback.answer("❌ Pembayaran belum masuk. Tunggu sebentar dan coba lagi.", show_alert=True)
-            
+
     except Exception as e:
         logger.error("[order] Failed to check order %s: %s", order_id, e)
         await callback.answer("Terjadi kesalahan saat mengecek.", show_alert=True)
@@ -982,12 +1215,16 @@ async def cancel_qris_payment(callback: CallbackQuery):
         order_repo = await get_order_repository()
         order = await order_repo.get_by_id(order_id)
         await order_repo.update_status(order_id, "cancelled")
-        
-        # Release lock jika Gopay
+
+        # Release lock jika GoPay atau ShopeePay
         if order and order.payment_method == "gopay":
             from app.application.services.factory import get_order_service
             order_svc = await get_order_service()
             order_svc.release_payment_lock(order.total_price)
+        elif order and order.payment_method == "shopeepay":
+            from app.application.services.factory import get_order_service
+            order_svc = await get_order_service()
+            await order_svc.release_shopeepay_lock(order.id)
     except Exception as e:
         logger.error("[order] Failed to cancel order %s: %s", order_id, e)
 
@@ -1022,9 +1259,14 @@ async def cancel_qris_payment(callback: CallbackQuery):
 
 
 # --- AUTO-EXPIRE QRIS ---
-async def _auto_expire_qris(bot: Bot, message: Message, order_id: str) -> None:
+async def _auto_expire_qris(
+    bot: Bot,
+    message: Message,
+    order_id: str,
+    expire_seconds: int = QRIS_EXPIRE_SECONDS,
+) -> None:
     """Auto-delete QRIS message after expiry and cancel the order."""
-    await asyncio.sleep(QRIS_EXPIRE_SECONDS)
+    await asyncio.sleep(expire_seconds)
 
     # Check if order is still pending (belum dibayar/dibatalkan)
     try:
@@ -1033,15 +1275,19 @@ async def _auto_expire_qris(bot: Bot, message: Message, order_id: str) -> None:
         order = await order_repo.get_by_id(order_id)
 
         if order and order.status == "pending":
-            # Cancel the order
-            await order_repo.update_status(order_id, "cancelled")
-            logger.info("[order] ⏰ Auto-expired: order_id=%s", order_id)
-            
-            # Release lock jika Gopay
-            if order.payment_method == "gopay":
+            if order.payment_method == "shopeepay":
+                # Keep payment_amount_locks active until locked_until (grace period)
                 from app.application.services.factory import get_order_service
                 order_svc = await get_order_service()
-                order_svc.release_payment_lock(order.total_price)
+                await order_svc.expire_shopeepay_order(order_id)
+            else:
+                await order_repo.update_status(order_id, "cancelled")
+                if order.payment_method == "gopay":
+                    from app.application.services.factory import get_order_service
+                    order_svc = await get_order_service()
+                    order_svc.release_payment_lock(order.total_price)
+
+            logger.info("[order] ⏰ Auto-expired: order_id=%s", order_id)
 
             # Clear flow message tracker (won't be needed anymore)
             try:
@@ -1050,13 +1296,20 @@ async def _auto_expire_qris(bot: Bot, message: Message, order_id: str) -> None:
             except Exception:
                 pass
 
+            try:
+                await message.delete()
             except Exception:
                 try:
-                    await message.edit_text(
-                        text=f"⏰ <b>PEMBAYARAN EXPIRED</b>\n\nOrder <code>{order_id}</code> telah dibatalkan karena melewati batas waktu."
+                    await message.edit_caption(
+                        caption=f"⏰ <b>PEMBAYARAN EXPIRED</b>\n\nOrder <code>{order_id[:8]}</code> telah dibatalkan karena melewati batas waktu."
                     )
                 except Exception:
-                    pass
+                    try:
+                        await message.edit_text(
+                            text=f"⏰ <b>PEMBAYARAN EXPIRED</b>\n\nOrder <code>{order_id[:8]}</code> telah dibatalkan karena melewati batas waktu."
+                        )
+                    except Exception:
+                        pass
     except Exception as e:
         logger.error("[order] Auto-expire error for %s: %s", order_id, e)
 

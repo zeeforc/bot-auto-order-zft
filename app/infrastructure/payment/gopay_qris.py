@@ -5,115 +5,27 @@ Generate dynamic EMVCo QRIS dari static QRIS string milik merchant GoPay.
 Pembayaran dideteksi via MacroDroid Android notification interception,
 bukan API resmi — sehingga ZERO FEE.
 
-Flow:
-1. Ambil static QRIS string dari env (GOPAY_STATIC_QRIS)
-2. Inject Tag 54 (Transaction Amount) dengan nominal unik
-3. Recalculate CRC16-CCITT (Tag 63)
-4. Generate QR image (PNG bytes)
-5. User scan & bayar → MacroDroid intercept notif → POST webhook → match amount
-
-Dependencies: crcmod, qrcode
+Dependencies: qrcode (CRC & EMVCo TLV pure-Python via qris_utils)
 """
 from __future__ import annotations
 
-import io
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-import crcmod.predefined
-import qrcode
-
-from config import settings
 from .base import PaymentProvider, PaymentResult, CallbackData
+from .qris_utils import build_dynamic_qris, generate_qr_bytes
 
 logger = logging.getLogger(__name__)
 
 
 def _build_dynamic_qris(static_qris: str, amount: int) -> str:
-    """Manipulasi EMVCo QRIS string: inject Tag 54 (amount) + recalc CRC16.
-
-    Args:
-        static_qris: Full EMVCo string (termasuk CRC di 4 char terakhir).
-        amount: Nominal pembayaran (IDR, integer).
-
-    Returns:
-        EMVCo string baru dengan Tag 54 + CRC16 yang valid.
-
-    Raises:
-        ValueError: Jika static_qris kosong atau terlalu pendek.
-    """
-    if not static_qris or len(static_qris) < 50:
-        raise ValueError(
-            "GOPAY_STATIC_QRIS tidak valid. Pastikan berisi full EMVCo string "
-            "(minimal 50 karakter, termasuk CRC)."
-        )
-
-    # 1. Remove existing CRC (Tag 63 = 4 char terakhir: "6304" + 4 hex)
-    #    Format CRC di EMVCo: "6304XXXX" (tag=63, len=04, value=XXXX)
-    #    Tapi di string akhir, hanya 4 hex terakhir yang kita buang
-    #    karena "6304" adalah prefix tag, bukan bagian CRC value saja.
-    #    Kita perlu remove "6304XXXX" (8 chars) dari akhir.
-    if static_qris.endswith("6304") or len(static_qris) < 8:
-        # Edge case: string belum ada CRC value
-        qris_without_crc = static_qris
-    else:
-        # Normal: remove last 4 hex chars (CRC value) tapi keep "6304" prefix
-        # Sebenarnya, kita remove semua dari "6304" ke akhir
-        crc_tag_pos = static_qris.rfind("6304")
-        if crc_tag_pos != -1:
-            qris_without_crc = static_qris[:crc_tag_pos]
-        else:
-            # Fallback: just remove last 4 chars
-            qris_without_crc = static_qris[:-4]
-
-    # 2. Construct Tag 54 (Transaction Amount)
-    amount_str = str(amount)
-    amount_len = str(len(amount_str)).zfill(2)
-    tag_54 = f"54{amount_len}{amount_str}"
-
-    # 3. Remove existing Tag 54 if present (dari QRIS yang sudah ada amount)
-    #    Cari pattern "54XX..." dan remove
-    import re
-    qris_without_crc = re.sub(r"54\d{2}\d+(?=5[5-9]|6[0-9])", "", qris_without_crc)
-
-    # 4. Insert Tag 54 sebelum Tag 58 (Country Code: "5802ID")
-    insert_pos = qris_without_crc.find("5802ID")
-    if insert_pos == -1:
-        # Fallback: insert sebelum Tag 59 atau di akhir
-        insert_pos = qris_without_crc.find("59")
-        if insert_pos == -1:
-            insert_pos = len(qris_without_crc)
-
-    new_payload = qris_without_crc[:insert_pos] + tag_54 + qris_without_crc[insert_pos:]
-
-    # 5. Append CRC tag prefix + recalculate CRC16-CCITT
-    new_payload += "6304"  # Tag 63, Length 04
-    crc16 = crcmod.predefined.Crc("crc-ccitt-false")
-    crc16.update(new_payload.encode("utf-8"))
-    crc_value = crc16.hexdigest().upper().zfill(4)
-
-    final_string = new_payload + crc_value
-    return final_string
+    """Manipulasi EMVCo QRIS string via qris_utils."""
+    return build_dynamic_qris(static_qris, amount, force_dynamic=True)
 
 
 def _generate_qr_bytes(data: str) -> bytes:
-    """Generate QR code image (PNG bytes) dari EMVCo QRIS string.
-
-    Output: high-res PNG, compact, scannable oleh semua e-wallet.
-    """
-    qr = qrcode.QRCode(
-        version=None,
-        error_correction=qrcode.constants.ERROR_CORRECT_L,
-        box_size=10,
-        border=2,
-    )
-    qr.add_data(data)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf.getvalue()
+    """Generate QR code image (PNG bytes) via qris_utils."""
+    return generate_qr_bytes(data)
 
 
 class GopayProvider(PaymentProvider):

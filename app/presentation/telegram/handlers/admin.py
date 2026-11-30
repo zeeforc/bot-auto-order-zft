@@ -68,8 +68,12 @@ async def cmd_admin(message: Message):
     text = (
         "🔧 <b>ADMIN PANEL</b>\n\n"
         "<b>Payment:</b>\n"
-        "• /setprovider - Ganti Payment Provider (GoPay/Pakasir)\n"
-        "• /getprovider - Lihat Provider aktif\n"
+        "• /setprovider - Ganti Payment Provider (JansPayment/ShopeePay/GoPay/Pakasir)\n"
+        "• /getprovider - Lihat detail & status Provider aktif\n"
+        "• /setjanskey KEY - Set API key JansPayment (auto-hapus pesan)\n"
+        "• /checkjans - Tes koneksi live JansPayment\n"
+        "• /setshopeecookie COOKIE - Set cookie ShopeePay (auto-hapus pesan)\n"
+        "• /checkshopee - Cek QRIS & koneksi portal ShopeePay\n"
         "• /setqris - Ganti tipe QRIS gateway\n"
         "• /getqris - Lihat tipe QRIS aktif\n\n"
         "<b>Produk:</b>\n"
@@ -191,23 +195,25 @@ async def cmd_setprovider(message: Message):
     from app.infrastructure.payment.factory import get_active_provider_name
     active = get_active_provider_name()
 
+    providers = [
+        ("janspayment", "🔵 JansPayment"),
+        ("shopeepay_web", "🟠 ShopeePay QRIS"),
+        ("gopay_web", "🟢 GoPay QRIS"),
+        ("pakasir", "⚡ Pakasir"),
+    ]
+
     text = (
-        "⚙️ <b>Toggle Payment Provider</b>\n\n"
+        "⚙️ <b>Pilih Payment Provider</b>\n\n"
         f"Aktif saat ini: <b>{active.upper()}</b>\n\n"
         "Klik tombol di bawah untuk mengganti:"
     )
 
     builder = InlineKeyboardBuilder()
-    
-    if active == "gopay_web":
-        # Jika gopay_web aktif, tombol switch ke pakasir
-        builder.button(text="🔄 Switch ke Pakasir", callback_data="admin:setprovider:pakasir")
-    else:
-        # Jika pakasir aktif, tombol switch ke gopay_web
-        builder.button(text="🔄 Switch ke GoPay QRIS", callback_data="admin:setprovider:gopay_web")
-        
+    for code, label in providers:
+        mark = " ✅" if active == code else ""
+        builder.button(text=f"{label}{mark}", callback_data=f"admin:setprovider:{code}")
+
     builder.adjust(1)
-    
     await message.answer(text, reply_markup=builder.as_markup())
 
 
@@ -217,23 +223,35 @@ async def handle_setprovider(callback: CallbackQuery):
     if not _is_admin(callback.from_user.id):
         return await callback.answer("⛔ Unauthorized", show_alert=True)
 
-    provider_name = callback.data.split(":")[2]
-    
+    provider_name = callback.data.split(":", 2)[2].lower()
+    valid_providers = {"janspayment", "shopeepay_web", "gopay_web", "pakasir", "tripay", "gopay"}
+    if provider_name not in valid_providers:
+        return await callback.answer("⚠️ Provider tidak valid!", show_alert=True)
+
     from app.infrastructure.payment.factory import get_active_provider_name, set_active_provider
     old_provider = get_active_provider_name()
-    
+
     if old_provider == provider_name:
         return await callback.answer("⚠️ Provider sudah aktif!", show_alert=True)
-        
+
     set_active_provider(provider_name)
     logger.info("[admin] Payment provider changed: %s → %s by user_id=%s", old_provider, provider_name, callback.from_user.id)
-    
+
+    hints = {
+        "janspayment": "💡 Gunakan /checkjans untuk tes koneksi atau /setjanskey untuk set API key.",
+        "shopeepay_web": "💡 Gunakan /checkshopee untuk validasi QRIS & sesi portal atau /setshopeecookie untuk update cookie.",
+        "gopay_web": "💡 Pastikan GoPay gateway Node.js berjalan dan GOPAY_STATIC_QRIS sudah diisi.",
+        "pakasir": "💡 Pastikan PAKASIR_PROJECT_SLUG & PAKASIR_API_KEY sudah diisi di .env.",
+    }
+    hint_text = hints.get(provider_name, "💡 Gunakan /getprovider untuk cek konfigurasi.")
+
     await callback.message.edit_text(
         text=(
             f"✅ <b>Payment Provider Updated!</b>\n\n"
-            f"• Sebelumnya: {old_provider}\n"
+            f"• Sebelumnya: <code>{old_provider}</code>\n"
             f"• Sekarang: <b>{provider_name}</b>\n\n"
-            f"💡 Perubahan langsung aktif dan tersimpan di .env!"
+            f"{hint_text}\n"
+            f"Perubahan langsung aktif (termasuk deposit) dan tersimpan di .env!"
         )
     )
     await callback.answer("✅ Updated!")
@@ -246,17 +264,207 @@ async def cmd_getprovider(message: Message):
         return
 
     from app.infrastructure.payment.factory import get_active_provider_name, get_active_provider
+    from app.infrastructure.payment.qris_utils import extract_qris_info
+
     name = get_active_provider_name()
-    
     provider = get_active_provider()
     provider_class = provider.__class__.__name__ if provider else "None"
-    
+
     text = (
         f"📋 <b>Payment Provider Aktif</b>\n\n"
         f"• Identifier: <code>{name}</code>\n"
         f"• Class: <code>{provider_class}</code>\n"
     )
+
+    if name == "shopeepay_web":
+        static_qris = getattr(settings, "_RUNTIME_SHOPEEPAY_STATIC_QRIS", getattr(settings, "SHOPEEPAY_STATIC_QRIS", ""))
+        api_url = getattr(settings, "SHOPEEPAY_API_URL", "")
+        cookie = getattr(settings, "_RUNTIME_SHOPEEPAY_COOKIE", getattr(settings, "SHOPEEPAY_COOKIE", ""))
+        if static_qris:
+            qinfo = extract_qris_info(static_qris)
+            qris_status = (
+                f"{'✅ Valid' if qinfo['crc_valid'] else '❌ CRC Invalid'} "
+                f"({qinfo['type']} | {qinfo['merchant_name'] or '-'} / {qinfo['merchant_city'] or '-'})"
+            )
+        else:
+            qris_status = "❌ Belum diisi"
+
+        text += (
+            f"\n<b>Detail ShopeePay:</b>\n"
+            f"• Static QRIS: {qris_status}\n"
+            f"• API URL: <code>{api_url or 'Belum diisi'}</code>\n"
+            f"• Method: <code>{getattr(settings, 'SHOPEEPAY_HTTP_METHOD', 'GET')}</code>\n"
+            f"• Cookie: {'✅ Set (' + str(len(cookie)) + ' chars)' if cookie else '❌ Kosong'}\n"
+            f"• Lock / Cooldown: {getattr(settings, 'SHOPEEPAY_LOCK_MINUTES', 5)}m / {getattr(settings, 'SHOPEEPAY_COOLDOWN_MINUTES', 1)}m\n"
+            f"• Poll Interval: {getattr(settings, 'SHOPEEPAY_POLL_INTERVAL_SECONDS', 7)}s\n"
+            f"• Diskon Min / Max: Rp {getattr(settings, 'SHOPEEPAY_DISCOUNT_MIN_AMOUNT', 10000):,} / {getattr(settings, 'SHOPEEPAY_MAX_DISCOUNT_PCT', 15)}%\n"
+            f"• Collision Offsets: <code>{getattr(settings, 'SHOPEEPAY_COLLISION_OFFSETS', '-500,-200,500,-1000')}</code>\n"
+            f"• Small Offsets: <code>{getattr(settings, 'SHOPEEPAY_SMALL_AMOUNT_OFFSETS', '100,200,500')}</code>\n"
+        )
+    elif name == "janspayment":
+        api_key = getattr(settings, "_RUNTIME_JANSPAYMENT_API_KEY", getattr(settings, "JANSPAYMENT_API_KEY", ""))
+        masked_key = f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 10 else ("✅ Set" if api_key else "❌ Kosong")
+        wh_secret = getattr(settings, "JANSPAYMENT_WEBHOOK_SECRET", "")
+        cb_url = getattr(settings, "JANSPAYMENT_CALLBACK_URL", "")
+        text += (
+            f"\n<b>Detail JansPayment:</b>\n"
+            f"• Base URL: <code>{getattr(settings, 'JANSPAYMENT_BASE_URL', 'https://janspayment.com')}</code>\n"
+            f"• API Key: <code>{masked_key}</code>\n"
+            f"• Webhook Secret: {'✅ Set' if wh_secret else '⚠️ Kosong (verifikasi dilewati)'}\n"
+            f"• Callback URL: <code>{cb_url or 'Default'}</code>\n"
+            f"• Poll Interval: {getattr(settings, 'JANSPAYMENT_POLL_INTERVAL_SECONDS', 5)}s\n"
+        )
+    elif name == "gopay_web":
+        static_qris = getattr(settings, "GOPAY_STATIC_QRIS", "")
+        text += (
+            f"\n<b>Detail GoPay Web:</b>\n"
+            f"• Gateway URL: <code>{getattr(settings, 'GOPAY_GATEWAY_URL', '')}</code>\n"
+            f"• Static QRIS: {'✅ Set' if static_qris else '❌ Kosong'}\n"
+        )
+    elif name == "pakasir":
+        text += (
+            f"\n<b>Detail Pakasir:</b>\n"
+            f"• Base URL: <code>{getattr(settings, 'PAKASIR_BASE_URL', '')}</code>\n"
+            f"• Project Slug: <code>{getattr(settings, 'PAKASIR_PROJECT_SLUG', '') or 'Kosong'}</code>\n"
+            f"• Method: <code>{getattr(settings, 'PAKASIR_PAYMENT_METHOD', 'qris')}</code>\n"
+        )
+
     await message.answer(text)
+
+
+# --- /setjanskey command ---
+@router.message(Command("setjanskey"))
+async def cmd_setjanskey(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+
+    raw_text = message.text or ""
+    parts = raw_text.split(maxsplit=1)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    if len(parts) < 2 or not parts[1].strip():
+        return await message.answer(
+            "🔑 <b>SET JANSPAYMENT API KEY</b>\n\n"
+            "Format: <code>/setjanskey API_KEY_KAMU</code>\n"
+            "⚠️ Pesan kamu otomatis dihapus demi keamanan."
+        )
+
+    api_key = parts[1].strip()
+    from app.infrastructure.payment.factory import set_janspayment_api_key
+    set_janspayment_api_key(api_key)
+
+    masked = f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 10 else "***"
+    await message.answer(
+        f"✅ <b>JansPayment API Key Updated!</b>\n\n"
+        f"• Key: <code>{masked}</code>\n"
+        f"• Tersimpan di runtime & <code>.env</code>\n"
+        f"💡 Jalankan /checkjans untuk uji koneksi."
+    )
+
+
+# --- /checkjans command ---
+@router.message(Command("checkjans"))
+async def cmd_checkjans(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+
+    from app.infrastructure.payment.factory import get_janspayment_provider
+    provider = get_janspayment_provider()
+    if not provider:
+        return await message.answer(
+            "⚠️ <b>JansPayment belum dikonfigurasi.</b>\n"
+            "Set API key dengan <code>/setjanskey API_KEY</code>."
+        )
+
+    res = await provider.get_payments(limit=5)
+    if res.get("ok"):
+        payments = res.get("payments") or []
+        await message.answer(
+            f"✅ <b>Koneksi JansPayment OK!</b>\n\n"
+            f"• Base URL: <code>{provider.base_url}</code>\n"
+            f"• Riwayat terambil: <b>{len(payments)}</b> transaksi\n"
+        )
+    else:
+        await message.answer(
+            f"❌ <b>Koneksi JansPayment Gagal</b>\n\n"
+            f"• Base URL: <code>{provider.base_url}</code>\n"
+            f"• Error: <code>{res.get('error', 'Unknown error')}</code>"
+        )
+
+
+# --- /setshopeecookie command ---
+@router.message(Command("setshopeecookie"))
+async def cmd_setshopeecookie(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+
+    raw_text = message.text or ""
+    parts = raw_text.split(maxsplit=1)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    if len(parts) < 2 or not parts[1].strip():
+        return await message.answer(
+            "🍪 <b>SET SHOPEEPAY COOKIE</b>\n\n"
+            "Format: <code>/setshopeecookie COOKIE_STRING</code>\n"
+            "⚠️ Pesan kamu otomatis dihapus demi keamanan."
+        )
+
+    cookie = parts[1].strip()
+    from app.infrastructure.payment.factory import set_shopeepay_cookie
+    from app.infrastructure.payment.shopeepay_poller import reset_session_alert_cooldown
+
+    set_shopeepay_cookie(cookie)
+    reset_session_alert_cooldown()
+
+    await message.answer(
+        f"✅ <b>ShopeePay Cookie Updated!</b>\n\n"
+        f"• Panjang: <code>{len(cookie)}</code> karakter\n"
+        f"• Cooldown alert sesi di-reset\n"
+        f"• Tersimpan di runtime & <code>.env</code>\n"
+        f"💡 Jalankan /checkshopee untuk tes koneksi live."
+    )
+
+
+# --- /checkshopee command ---
+@router.message(Command("checkshopee"))
+async def cmd_checkshopee(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+
+    from app.infrastructure.payment.factory import get_shopeepay_provider
+    from app.infrastructure.payment.qris_utils import extract_qris_info
+
+    static_qris = getattr(settings, "_RUNTIME_SHOPEEPAY_STATIC_QRIS", getattr(settings, "SHOPEEPAY_STATIC_QRIS", ""))
+    if static_qris:
+        qinfo = extract_qris_info(static_qris)
+        qris_line = (
+            f"{'✅ Valid' if qinfo['crc_valid'] else '❌ CRC Invalid'} "
+            f"({qinfo['type']} | {qinfo['merchant_name'] or '-'} / {qinfo['merchant_city'] or '-'})"
+        )
+    else:
+        qris_line = "❌ SHOPEEPAY_STATIC_QRIS kosong"
+
+    provider = get_shopeepay_provider()
+    res = await provider.fetch_recent_transactions()
+    if res.get("ok"):
+        txs = res.get("transactions", [])
+        api_line = f"✅ OK ({len(txs)} transaksi masuk terbaca)"
+    elif res.get("session_expired"):
+        api_line = f"⚠️ SESSION EXPIRED ({res.get('error', '')})"
+    else:
+        api_line = f"❌ Error: {res.get('error', 'Unknown')}"
+
+    await message.answer(
+        f"🟠 <b>DIAGNOSTIK SHOPEEPAY</b>\n\n"
+        f"• Static QRIS: {qris_line}\n"
+        f"• Portal API: {api_line}\n"
+    )
 
 
 # --- /stats command ---

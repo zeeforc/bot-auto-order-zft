@@ -7,6 +7,7 @@ Flow:
 3. User konfirmasi → generate QRIS via Tripay (atau mock)
 4. User bayar → webhook callback update saldo (handled by PaymentService)
 """
+import asyncio
 import io
 import logging
 from datetime import datetime, timedelta
@@ -202,21 +203,37 @@ async def confirm_deposit(callback: CallbackQuery, state: FSMContext):
     )
 
     # Kirim QRIS: production = QR image, sandbox = text + link
+    qris_msg = None
     try:
         if _is_valid_qris_string(result.qr_string):
             # PRODUCTION: Generate QR image dari EMV QRIS string asli
             qr_bytes = _generate_qr_image(result.qr_string)
             qr_photo = BufferedInputFile(qr_bytes, filename="qris_deposit.png")
-            await callback.message.answer_photo(
+            qris_msg = await callback.message.answer_photo(
                 photo=qr_photo,
                 caption=caption,
             )
         else:
             # SANDBOX: Text only + checkout link
-            await callback.message.answer(text=caption)
+            qris_msg = await callback.message.answer(text=caption)
     except Exception as e:
         logger.error("[deposit] Failed to send QRIS: %s", e)
-        await callback.message.answer(text=caption)
+        qris_msg = await callback.message.answer(text=caption)
+
+    # Spawn JansPayment deposit poller if active provider is janspayment
+    from app.infrastructure.payment.factory import get_active_provider_name
+    if get_active_provider_name() == "janspayment" and result.payment_ref:
+        from app.presentation.web.janspayment_callback import poll_janspayment_deposit
+        asyncio.create_task(
+            poll_janspayment_deposit(
+                callback.bot,
+                user_id,
+                amount,
+                result.payment_ref,
+                result.merchant_ref or result.payment_ref,
+                qris_msg,
+            )
+        )
 
     await state.clear()
     await callback.answer()

@@ -27,6 +27,7 @@ class DepositResult:
     success: bool
     payment_url: Optional[str] = None
     payment_ref: Optional[str] = None
+    merchant_ref: Optional[str] = None
     qr_url: Optional[str] = None
     qr_string: Optional[str] = None
     amount: int = 0
@@ -94,9 +95,10 @@ class DepositService:
                 )
 
             # Step 3: Generate payment via gateway
-            if self._payment_gateway is None:
-                # Try generic provider (Pakasir, etc)
-                from app.infrastructure.payment.factory import get_active_provider
+            from app.infrastructure.payment.factory import get_active_provider, get_active_provider_name
+
+            active_name = get_active_provider_name()
+            if active_name != "tripay" or self._payment_gateway is None:
                 provider = get_active_provider()
                 if provider:
                     result = await provider.create_deposit(user_id=user_id, amount=amount)
@@ -105,6 +107,7 @@ class DepositService:
                             success=True,
                             payment_url=result.checkout_url,
                             payment_ref=result.reference or result.merchant_ref,
+                            merchant_ref=result.merchant_ref or result.reference,
                             qr_url=None,
                             qr_string=result.qr_string,
                             amount=amount,
@@ -119,20 +122,22 @@ class DepositService:
                             error_message=result.error or "Gagal membuat pembayaran.",
                         )
 
-                # No gateway at all - mock mode
-                logger.warning("[deposit] PaymentGateway belum di-set, pakai mock")
-                return DepositResult(
-                    success=True,
-                    payment_url="https://example.com/checkout/mock",
-                    payment_ref=f"DEP-{user_id}-{amount}",
-                    qr_url=None,
-                    amount=amount,
-                    fee=357,
-                    total=amount + 357,
-                    expired_at="2026-05-20 23:59:59",
-                )
+                if active_name != "tripay" or self._payment_gateway is None:
+                    # No gateway at all - mock mode
+                    logger.warning("[deposit] PaymentGateway belum di-set, pakai mock")
+                    return DepositResult(
+                        success=True,
+                        payment_url="https://example.com/checkout/mock",
+                        payment_ref=f"DEP-{user_id}-{amount}",
+                        merchant_ref=f"DEP-{user_id}-{amount}",
+                        qr_url=None,
+                        amount=amount,
+                        fee=357,
+                        total=amount + 357,
+                        expired_at="2026-05-20 23:59:59",
+                    )
 
-            # Real payment gateway call
+            # Real payment gateway call (Tripay legacy path)
             payment_data = await self._payment_gateway.create_qris_deposit(
                 user_id=user_id,
                 amount=amount,
@@ -154,6 +159,7 @@ class DepositService:
                 success=True,
                 payment_url=payment_data.get("checkout_url"),
                 payment_ref=payment_data.get("reference"),
+                merchant_ref=payment_data.get("merchant_ref") or payment_data.get("reference"),
                 qr_url=payment_data.get("qr_url"),
                 qr_string=payment_data.get("qr_string"),
                 amount=amount,

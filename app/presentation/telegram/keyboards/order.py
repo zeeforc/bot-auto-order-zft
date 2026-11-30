@@ -15,10 +15,16 @@ def get_product_detail_keyboard(product_id: int, qty: int) -> InlineKeyboardMark
     
     from app.infrastructure.payment.factory import get_active_provider_name
     provider_name = get_active_provider_name()
-    if provider_name == "gopay_web":
+    if provider_name == "janspayment":
+        btn_text = "🔵 QRIS (JansPayment)"
+    elif provider_name == "shopeepay_web":
+        btn_text = "🟠 QRIS (ShopeePay)"
+    elif provider_name in ("gopay_web", "gopay"):
         btn_text = "🟢 QRIS (GoPay)"
-    else:
+    elif provider_name == "pakasir":
         btn_text = "⚡ QRIS (Pakasir)"
+    else:
+        btn_text = "⚡ QRIS (Tripay)"
         
     builder.button(text=btn_text, callback_data=f"checkout:qris:{product_id}:{qty}")
     

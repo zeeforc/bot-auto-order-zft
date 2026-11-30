@@ -62,8 +62,16 @@ class Order:
     payment_method: Optional[str] = None
     payment_ref: Optional[str] = None
     variant_id: Optional[int] = None
+    payable_amount: Optional[int] = None
+    price_offset: int = 0
+    expires_at: Optional[datetime] = None
     created_at: datetime = field(default_factory=datetime.now)
     updated_at: datetime = field(default_factory=datetime.now)
+
+    @property
+    def effective_payable_amount(self) -> int:
+        """Nominal yang harus dibayar (fallback ke total_price bila payable_amount NULL)."""
+        return self.payable_amount if self.payable_amount is not None else self.total_price
 
     def can_cancel(self) -> bool:
         """Business rule: hanya bisa cancel kalau belum dibayar."""

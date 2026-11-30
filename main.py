@@ -22,6 +22,18 @@ async def on_startup() -> None:
     else:
         logger.warning("⚠️ Database tidak tersedia, pakai mock repositories")
 
+    try:
+        from app.application.services.factory import get_order_service
+        from app.infrastructure.payment.shopeepay_poller import ensure_poller_running
+
+        order_service = await get_order_service()
+        pending_sp = await order_service.get_pending_shopeepay_orders()
+        if pending_sp:
+            ensure_poller_running()
+            logger.info("▶️ Resumed ShopeePay poller (%d pending orders)", len(pending_sp))
+    except Exception as e:
+        logger.warning("⚠️ Failed to check pending ShopeePay orders on startup: %s", e)
+
 
 async def on_shutdown() -> None:
     """Cleanup resources on bot shutdown."""
@@ -82,6 +94,12 @@ async def _register_commands(bot: Bot) -> None:
         BotCommand(command="topusers", description="User top spender"),
         BotCommand(command="setqris", description="Ganti QRIS method"),
         BotCommand(command="getqris", description="Lihat QRIS method"),
+        BotCommand(command="setprovider", description="Ganti Payment Provider"),
+        BotCommand(command="getprovider", description="Lihat detail Provider aktif"),
+        BotCommand(command="setjanskey", description="Set JansPayment API key"),
+        BotCommand(command="checkjans", description="Cek koneksi JansPayment"),
+        BotCommand(command="setshopeecookie", description="Set cookie ShopeePay"),
+        BotCommand(command="checkshopee", description="Cek QRIS & portal ShopeePay"),
         BotCommand(command="stats", description="Statistik bot"),
         BotCommand(command="testwebhook", description="Simulasi callback PAID"),
         BotCommand(command="webhookinfo", description="Info webhook"),
@@ -144,9 +162,13 @@ async def run_bot() -> None:
     from app.presentation.web.callbacks import set_bot
     from app.presentation.web.pakasir_callback import set_bot as set_bot_pakasir
     from app.presentation.web.gopay_callback import set_bot as set_bot_gopay
+    from app.presentation.web.janspayment_callback import set_bot as set_bot_janspayment
+    from app.infrastructure.payment.shopeepay_poller import set_bot as set_bot_shopeepay
     set_bot(bot)
     set_bot_pakasir(bot)
     set_bot_gopay(bot)
+    set_bot_janspayment(bot)
+    set_bot_shopeepay(bot)
 
     # Register bot commands (different for admin vs user)
     await _register_commands(bot)
@@ -172,6 +194,10 @@ async def run_webhook_server() -> None:
     from app.presentation.web.gopay_callback import router as gopay_router
     webhook_app.include_router(gopay_router)
 
+    # Register JansPayment webhook (POST /webhook/janspayment)
+    from app.presentation.web.janspayment_callback import router as janspayment_router
+    webhook_app.include_router(janspayment_router)
+
     config = uvicorn.Config(
         webhook_app,
         host="0.0.0.0",
@@ -183,21 +209,47 @@ async def run_webhook_server() -> None:
 
 
 async def _cleanup_stale_orders() -> None:
-    """Background task: cancel orders pending > 30 menit (safety net)."""
+    """Background task (runs every 1 minute):
+    1. Cancel pending orders past expires_at.
+    2. Delete expired payment_amount_locks (locked_until <= NOW()).
+    3. Every 30 minutes: safety-net cancel legacy orders with expires_at IS NULL > 30m.
+    """
+    tick = 0
     while True:
-        await asyncio.sleep(30 * 60)  # Run every 30 minutes
+        await asyncio.sleep(60)
+        tick += 1
         try:
             from app.infrastructure.database.connection import get_pool
             pool = get_pool()
             if pool:
                 async with pool.acquire() as conn:
-                    result = await conn.execute("""
-                        UPDATE orders SET status = 'cancelled'
-                        WHERE status = 'pending'
-                          AND created_at < NOW() - INTERVAL '30 minutes'
+                    res_exp = await conn.execute("""
+                        UPDATE orders
+                           SET status = 'cancelled', updated_at = NOW()
+                         WHERE status = 'pending'
+                           AND expires_at IS NOT NULL
+                           AND expires_at <= NOW()
                     """)
-                    if "UPDATE" in result and result != "UPDATE 0":
-                        logger.info("[cleanup] Stale orders cancelled: %s", result)
+                    if "UPDATE" in res_exp and res_exp != "UPDATE 0":
+                        logger.info("[cleanup] Expired orders cancelled: %s", res_exp)
+
+                    res_locks = await conn.execute("""
+                        DELETE FROM payment_amount_locks
+                         WHERE locked_until <= NOW()
+                    """)
+                    if "DELETE" in res_locks and res_locks != "DELETE 0":
+                        logger.info("[cleanup] Expired payment locks removed: %s", res_locks)
+
+                    if tick % 30 == 0:
+                        res_legacy = await conn.execute("""
+                            UPDATE orders
+                               SET status = 'cancelled', updated_at = NOW()
+                             WHERE status = 'pending'
+                               AND expires_at IS NULL
+                               AND created_at < NOW() - INTERVAL '30 minutes'
+                        """)
+                        if "UPDATE" in res_legacy and res_legacy != "UPDATE 0":
+                            logger.info("[cleanup] Legacy stale orders cancelled: %s", res_legacy)
         except Exception as e:
             logger.error("[cleanup] Error: %s", e)
 
