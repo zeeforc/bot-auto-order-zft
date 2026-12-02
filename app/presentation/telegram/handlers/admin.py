@@ -18,6 +18,7 @@ from app.presentation.telegram.states import (
     EditVariantStates,
     DelVariantStates,
     DelAllStockStates,
+    ShopeePayCurlStates,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,9 @@ async def cmd_admin(message: Message):
         "• /setjanskey KEY - Set API key JansPayment (auto-hapus pesan)\n"
         "• /checkjans - Tes koneksi live JansPayment\n"
         "• /setshopeecookie COOKIE - Set cookie ShopeePay (auto-hapus pesan)\n"
+        "• /setshopeecurl - Update full cURL ShopeePay (cookie/UA/token)\n"
+        "• /setshopeeproxy URL|off - Set/matikan proxy ShopeePay\n"
+        "• /setshopeepoll DETIK - Atur interval polling ShopeePay (5-60s)\n"
         "• /checkshopee - Cek QRIS & koneksi portal ShopeePay\n"
         "• /setqris - Ganti tipe QRIS gateway\n"
         "• /getqris - Lihat tipe QRIS aktif\n\n"
@@ -278,8 +282,12 @@ async def cmd_getprovider(message: Message):
 
     if name == "shopeepay_web":
         static_qris = getattr(settings, "_RUNTIME_SHOPEEPAY_STATIC_QRIS", getattr(settings, "SHOPEEPAY_STATIC_QRIS", ""))
-        api_url = getattr(settings, "SHOPEEPAY_API_URL", "")
+        api_url = getattr(settings, "_RUNTIME_SHOPEEPAY_API_URL", getattr(settings, "SHOPEEPAY_API_URL", ""))
+        http_method = getattr(settings, "_RUNTIME_SHOPEEPAY_HTTP_METHOD", getattr(settings, "SHOPEEPAY_HTTP_METHOD", "GET"))
         cookie = getattr(settings, "_RUNTIME_SHOPEEPAY_COOKIE", getattr(settings, "SHOPEEPAY_COOKIE", ""))
+        proxy_url = getattr(settings, "_RUNTIME_SHOPEEPAY_PROXY_URL", getattr(settings, "SHOPEEPAY_PROXY_URL", ""))
+        extra_headers = getattr(settings, "_RUNTIME_SHOPEEPAY_EXTRA_HEADERS", getattr(settings, "SHOPEEPAY_EXTRA_HEADERS", ""))
+        poll_interval = getattr(settings, "_RUNTIME_SHOPEEPAY_POLL_INTERVAL_SECONDS", getattr(settings, "SHOPEEPAY_POLL_INTERVAL_SECONDS", 7))
         if static_qris:
             qinfo = extract_qris_info(static_qris)
             qris_status = (
@@ -289,14 +297,19 @@ async def cmd_getprovider(message: Message):
         else:
             qris_status = "❌ Belum diisi"
 
+        proxy_status = "✅ Aktif" if proxy_url else "➖ Tidak pakai"
+        headers_status = "✅ Set" if extra_headers else "➖ Default"
+
         text += (
             f"\n<b>Detail ShopeePay:</b>\n"
             f"• Static QRIS: {qris_status}\n"
             f"• API URL: <code>{api_url or 'Belum diisi'}</code>\n"
-            f"• Method: <code>{getattr(settings, 'SHOPEEPAY_HTTP_METHOD', 'GET')}</code>\n"
+            f"• Method: <code>{http_method}</code>\n"
             f"• Cookie: {'✅ Set (' + str(len(cookie)) + ' chars)' if cookie else '❌ Kosong'}\n"
+            f"• Extra Headers/UA: {headers_status}\n"
+            f"• Proxy: {proxy_status}\n"
             f"• Lock / Cooldown: {getattr(settings, 'SHOPEEPAY_LOCK_MINUTES', 5)}m / {getattr(settings, 'SHOPEEPAY_COOLDOWN_MINUTES', 1)}m\n"
-            f"• Poll Interval: {getattr(settings, 'SHOPEEPAY_POLL_INTERVAL_SECONDS', 7)}s\n"
+            f"• Poll Interval: {poll_interval}s\n"
             f"• Diskon Min / Max: Rp {getattr(settings, 'SHOPEEPAY_DISCOUNT_MIN_AMOUNT', 10000):,} / {getattr(settings, 'SHOPEEPAY_MAX_DISCOUNT_PCT', 15)}%\n"
             f"• Collision Offsets: <code>{getattr(settings, 'SHOPEEPAY_COLLISION_OFFSETS', '-500,-200,500,-1000')}</code>\n"
             f"• Small Offsets: <code>{getattr(settings, 'SHOPEEPAY_SMALL_AMOUNT_OFFSETS', '100,200,500')}</code>\n"
@@ -428,6 +441,159 @@ async def cmd_setshopeecookie(message: Message):
         f"• Cooldown alert sesi di-reset\n"
         f"• Tersimpan di runtime & <code>.env</code>\n"
         f"💡 Jalankan /checkshopee untuk tes koneksi live."
+    )
+
+
+# --- /setshopeecurl command ---
+async def _apply_shopeepay_curl(message: Message, curl_text: str) -> None:
+    from app.infrastructure.payment.shopeepay_web import parse_curl_command
+    from app.infrastructure.payment.factory import set_shopeepay_curl_config
+    from app.infrastructure.payment.shopeepay_poller import reset_session_alert_cooldown
+
+    try:
+        parsed = parse_curl_command(curl_text)
+    except ValueError as e:
+        await message.answer(f"⚠️ cURL tidak valid: {e}")
+        return
+
+    updated = set_shopeepay_curl_config(parsed)
+    reset_session_alert_cooldown()
+
+    summary = "\n".join(f"• {item}" for item in updated) if updated else "• Tidak ada field yang berubah"
+    await message.answer(
+        f"✅ <b>ShopeePay cURL Config Updated!</b>\n\n"
+        f"{summary}\n\n"
+        f"• Cooldown alert sesi di-reset & tersimpan di <code>.env</code>\n"
+        f"💡 Jalankan /checkshopee untuk tes koneksi live."
+    )
+
+
+@router.message(Command("setshopeecurl"))
+async def cmd_setshopeecurl(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+
+    raw_text = message.text or ""
+    parts = raw_text.split(maxsplit=1)
+    if len(parts) >= 2 and parts[1].strip():
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        await state.clear()
+        await _apply_shopeepay_curl(message, parts[1].strip())
+        return
+
+    await state.clear()
+    await state.set_state(ShopeePayCurlStates.waiting_for_curl)
+    await message.answer(
+        "📋 <b>SET SHOPEEPAY VIA COPY-AS-CURL</b>\n\n"
+        "Paste hasil <b>Copy as cURL</b> dari Firefox/Chrome untuk request "
+        "<code>get-transaction-list</code>.\n\n"
+        "Bot otomatis ekstrak <b>URL, Method, Cookie, User-Agent/Headers, dan Body+Token</b> "
+        "lalu langsung hapus pesan kamu demi keamanan.\n\n"
+        "Ketik /cancel atau klik Batal jika ingin membatalkan.",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@router.message(ShopeePayCurlStates.waiting_for_curl)
+async def handle_setshopeecurl_input(message: Message, state: FSMContext):
+    if not _is_admin(message.from_user.id):
+        return
+
+    curl_text = (message.text or "").strip()
+    if curl_text.lower() == "/cancel":
+        await state.clear()
+        await message.answer("❌ Dibatalkan.")
+        return
+
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    await state.clear()
+    await _apply_shopeepay_curl(message, curl_text)
+
+
+# --- /setshopeeproxy command ---
+@router.message(Command("setshopeeproxy"))
+async def cmd_setshopeeproxy(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+
+    raw_text = message.text or ""
+    parts = raw_text.split(maxsplit=1)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    if len(parts) < 2 or not parts[1].strip():
+        return await message.answer(
+            "🌐 <b>SET SHOPEEPAY PROXY</b>\n\n"
+            "• Aktifkan: <code>/setshopeeproxy http://user:pass@ip:port</code>\n"
+            "• Matikan: <code>/setshopeeproxy off</code>\n\n"
+            "⚠️ Pesan kamu otomatis dihapus demi keamanan."
+        )
+
+    val = parts[1].strip()
+    from app.infrastructure.payment.factory import set_shopeepay_proxy
+
+    if val.lower() in ("off", "none", "clear", "disable", "hapus"):
+        set_shopeepay_proxy("")
+        await message.answer("✅ <b>Proxy ShopeePay dimatikan.</b>\nTersimpan di runtime & <code>.env</code>.")
+        return
+
+    if not val.startswith(("http://", "https://", "socks5://", "socks5h://")):
+        return await message.answer("⚠️ URL proxy harus diawali <code>http://</code>, <code>https://</code>, atau <code>socks5://</code>.")
+
+    set_shopeepay_proxy(val)
+    host_part = val.split("@")[-1]
+    await message.answer(
+        f"✅ <b>Proxy ShopeePay Updated!</b>\n\n"
+        f"• Endpoint: <code>{host_part}</code>\n"
+        f"• Tersimpan di runtime & <code>.env</code>\n"
+        f"💡 Jalankan /checkshopee untuk tes koneksi lewat proxy."
+    )
+
+
+# --- /setshopeepoll command ---
+@router.message(Command("setshopeepoll"))
+async def cmd_setshopeepoll(message: Message):
+    if not _is_admin(message.from_user.id):
+        return
+
+    args = (message.text or "").split()
+    if len(args) < 2:
+        current = getattr(
+            settings,
+            "_RUNTIME_SHOPEEPAY_POLL_INTERVAL_SECONDS",
+            getattr(settings, "SHOPEEPAY_POLL_INTERVAL_SECONDS", 7),
+        )
+        return await message.answer(
+            f"⏱️ <b>SET INTERVAL POLLING SHOPEEPAY</b>\n\n"
+            f"• Saat ini: <b>{current} detik</b>\n"
+            f"• Format: <code>/setshopeepoll DETIK</code> (5 - 60)\n"
+            f"• Rekomendasi aman: <code>7</code> - <code>15</code> detik"
+        )
+
+    try:
+        seconds = int(args[1])
+    except ValueError:
+        return await message.answer("⚠️ Masukkan angka detik (5 - 60).")
+
+    if seconds < 5 or seconds > 60:
+        return await message.answer("⚠️ Interval harus antara <b>5</b> sampai <b>60</b> detik agar aman dari rate-limit.")
+
+    from app.infrastructure.payment.factory import set_shopeepay_poll_interval
+    set_shopeepay_poll_interval(seconds)
+
+    await message.answer(
+        f"✅ <b>Interval Polling ShopeePay Updated!</b>\n\n"
+        f"• Interval baru: <b>{seconds} detik</b>\n"
+        f"• Langsung aktif & tersimpan di <code>.env</code>."
     )
 
 

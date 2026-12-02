@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -50,6 +51,7 @@ _DEFAULT_AMOUNT_FIELDS = (
 _DEFAULT_TIME_FIELDS = (
     "created_at",
     "create_time",
+    "createTime",
     "transaction_time",
     "paid_at",
     "timestamp",
@@ -69,6 +71,7 @@ _DEFAULT_STATUS_FIELDS = (
 _DEFAULT_TX_ID_FIELDS = (
     "tx_id",
     "transaction_id",
+    "transactionId",
     "trx_id",
     "id",
     "reference_id",
@@ -373,6 +376,111 @@ def parse_shopee_transactions(
     return parsed
 
 
+_CURL_KEEP_HEADERS = {
+    "user-agent",
+    "origin",
+    "referer",
+    "authorization",
+    "x-csrftoken",
+    "x-csrf-token",
+    "x-token",
+    "x-timestamp-ms",
+    "x-sap-ri",
+    "x-sap-sec",
+}
+
+
+def parse_curl_command(curl_text: str) -> dict[str, Any]:
+    """Extract URL, HTTP method, cookie, browser headers, and body template from Copy-as-cURL."""
+    cleaned = re.sub(r"\\\r?\n", " ", (curl_text or "").strip())
+    if not cleaned:
+        raise ValueError("Teks cURL kosong.")
+
+    tokens = shlex.split(cleaned)
+    if not tokens:
+        raise ValueError("Format cURL tidak valid.")
+
+    url = ""
+    method = ""
+    cookie = ""
+    extra_headers: dict[str, str] = {}
+    body = ""
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "curl":
+            i += 1
+            continue
+        if tok in ("-X", "--request") and i + 1 < len(tokens):
+            method = tokens[i + 1].upper()
+            i += 2
+            continue
+        if tok == "--url" and i + 1 < len(tokens):
+            url = tokens[i + 1]
+            i += 2
+            continue
+        if tok in ("-H", "--header") and i + 1 < len(tokens):
+            raw_hdr = tokens[i + 1]
+            if ":" in raw_hdr:
+                name, val = raw_hdr.split(":", 1)
+                name_clean = name.strip()
+                val_clean = val.strip()
+                name_lower = name_clean.lower()
+                if name_lower == "cookie":
+                    cookie = val_clean
+                elif name_lower in _CURL_KEEP_HEADERS and val_clean:
+                    if name_lower == "x-timestamp-ms":
+                        extra_headers[name_clean] = "{timestamp_ms}"
+                    else:
+                        extra_headers[name_clean] = val_clean
+            i += 2
+            continue
+        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            cookie = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-A", "--user-agent") and i + 1 < len(tokens):
+            extra_headers["User-Agent"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-e", "--referer") and i + 1 < len(tokens):
+            extra_headers["Referer"] = tokens[i + 1].strip()
+            i += 2
+            continue
+        if tok in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode") and i + 1 < len(tokens):
+            body = tokens[i + 1]
+            if not method:
+                method = "POST"
+            i += 2
+            continue
+        if tok.startswith(("http://", "https://")) and not url:
+            url = tok
+            i += 1
+            continue
+        i += 1
+
+    if not url and not cookie and not body:
+        raise ValueError("Tidak ditemukan URL, Cookie, atau Body dari cURL tersebut.")
+
+    if not method:
+        method = "POST" if body else "GET"
+
+    if body:
+        body = re.sub(r'("startTime"\s*:\s*)\d+', r"\g<1>{start_ts}", body)
+        body = re.sub(r'("endTime"\s*:\s*)\d+', r"\g<1>{end_ts}", body)
+        body = re.sub(r'("start_time"\s*:\s*)\d+', r"\g<1>{start_ts}", body)
+        body = re.sub(r'("end_time"\s*:\s*)\d+', r"\g<1>{end_ts}", body)
+
+    return {
+        "url": url,
+        "method": method,
+        "cookie": cookie,
+        "extra_headers": extra_headers,
+        "body": body,
+    }
+
+
 class ShopeePayWebProvider(PaymentProvider):
     """ShopeePay Static QRIS + Pluggable Web Portal Poller Provider."""
 
@@ -461,9 +569,16 @@ class ShopeePayWebProvider(PaymentProvider):
     async def cancel_transaction(self, order_id: str, amount: int = 0) -> bool:
         return True
 
+    @staticmethod
+    def _get_setting(attr: str, default: Any = "") -> Any:
+        runtime_val = getattr(settings, f"_RUNTIME_{attr}", None)
+        if runtime_val is not None:
+            return runtime_val
+        return getattr(settings, attr, default)
+
     async def fetch_recent_transactions(self) -> dict[str, Any]:
         """Fetch and parse recent incoming transactions from ShopeePay portal endpoint."""
-        api_url = getattr(settings, "SHOPEEPAY_API_URL", "").strip()
+        api_url = str(self._get_setting("SHOPEEPAY_API_URL", "")).strip()
         if not api_url:
             return {
                 "ok": False,
@@ -472,11 +587,11 @@ class ShopeePayWebProvider(PaymentProvider):
                 "error": "SHOPEEPAY_API_URL belum dikonfigurasi.",
             }
 
-        method = getattr(settings, "SHOPEEPAY_HTTP_METHOD", "GET").strip().upper() or "GET"
+        method = str(self._get_setting("SHOPEEPAY_HTTP_METHOD", "GET")).strip().upper() or "GET"
         cookie = self._get_cookie().strip()
-        extra_headers_raw = getattr(settings, "SHOPEEPAY_EXTRA_HEADERS", "").strip()
-        proxy_url = getattr(settings, "SHOPEEPAY_PROXY_URL", "").strip() or None
-        request_body_raw = getattr(settings, "SHOPEEPAY_REQUEST_BODY", "")
+        extra_headers_raw = str(self._get_setting("SHOPEEPAY_EXTRA_HEADERS", "")).strip()
+        proxy_url = str(self._get_setting("SHOPEEPAY_PROXY_URL", "")).strip() or None
+        request_body_raw = str(self._get_setting("SHOPEEPAY_REQUEST_BODY", ""))
 
         headers: dict[str, str] = {
             "Accept": "application/json, text/plain, */*",
@@ -488,12 +603,19 @@ class ShopeePayWebProvider(PaymentProvider):
         if cookie:
             headers["Cookie"] = cookie
 
+        now_ms = str(int(time.time() * 1000))
         if extra_headers_raw:
             try:
                 extra = json.loads(extra_headers_raw)
                 if isinstance(extra, dict):
+                    existing_lower = {k.lower(): k for k in headers}
                     for k, v in extra.items():
-                        headers[str(k)] = str(v)
+                        key_str = str(k)
+                        val_str = str(v).replace("{timestamp_ms}", now_ms)
+                        prev_key = existing_lower.get(key_str.lower())
+                        if prev_key and prev_key != key_str:
+                            del headers[prev_key]
+                        headers[key_str] = val_str
             except Exception as e:
                 logger.warning("[shopeepay] Invalid SHOPEEPAY_EXTRA_HEADERS JSON: %s", e)
 

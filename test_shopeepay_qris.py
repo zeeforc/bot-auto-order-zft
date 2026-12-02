@@ -422,3 +422,67 @@ def test_order_entity_effective_payable_amount_fallback():
         id="2", user_id=1, product_id=1, quantity=1, total_price=12000, payable_amount=11500, price_offset=-500, status="pending"
     )
     assert o_offset.effective_payable_amount == 11500
+
+
+def test_parse_real_shopee_partner_response_and_curl(monkeypatch):
+    from app.infrastructure.payment import factory as payment_factory
+    from app.infrastructure.payment.shopeepay_web import parse_curl_command
+    from config import settings
+
+    # 1. Real Shopee Partner response (data.list, amount="1.000", createTime, transactionId, status=3)
+    real_resp = {
+        "code": 0,
+        "data": {
+            "list": [
+                {
+                    "transactionId": "148424305616293625",
+                    "createTime": 1796205729,
+                    "amount": "1.000",
+                    "status": 3,
+                    "transactionType": 1,
+                }
+            ],
+            "total": "1",
+        },
+        "msg": "",
+    }
+    txs = parse_shopee_transactions(real_resp)
+    assert len(txs) == 1
+    assert txs[0]["tx_id"] == "148424305616293625"
+    assert txs[0]["amount"] == 1000
+    assert txs[0]["timestamp"] == datetime.fromtimestamp(1796205729, tz=timezone.utc)
+
+    # 2. Copy-as-cURL parser
+    sample_curl = (
+        "curl 'https://shopeepay.shopee.co.id/merchant/v1/partner-web/get-transaction-list' \\\n"
+        "  -H 'User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0' \\\n"
+        "  -H 'Origin: https://partner.shopee.co.id' \\\n"
+        "  -H 'Referer: https://partner.shopee.co.id/' \\\n"
+        "  -H 'X-Timestamp-Ms: 1796205945161' \\\n"
+        "  -H 'Cookie: SPC_F=abc; __shopee_partner_website_x_token_live=jwt123' \\\n"
+        "  --data-raw '{\"data\":{\"filter\":{\"endTime\":1796230800,\"startTime\":1793638800},\"metadata\":{\"token\":\"TOK1\"}}}'"
+    )
+    parsed = parse_curl_command(sample_curl)
+    assert parsed["url"] == "https://shopeepay.shopee.co.id/merchant/v1/partner-web/get-transaction-list"
+    assert parsed["method"] == "POST"
+    assert parsed["cookie"] == "SPC_F=abc; __shopee_partner_website_x_token_live=jwt123"
+    assert parsed["extra_headers"]["User-Agent"].startswith("Mozilla/5.0 (X11; Linux")
+    assert parsed["extra_headers"]["X-Timestamp-Ms"] == "{timestamp_ms}"
+    assert '"startTime":{start_ts}' in parsed["body"]
+    assert '"endTime":{end_ts}' in parsed["body"]
+
+    # 3. Runtime setters (without writing .env on disk)
+    monkeypatch.setattr(payment_factory, "_persist_env_key", lambda k, v: None)
+    updated = payment_factory.set_shopeepay_curl_config(parsed)
+    assert any("Cookie" in u for u in updated)
+    assert getattr(settings, "_RUNTIME_SHOPEEPAY_API_URL") == parsed["url"]
+
+    payment_factory.set_shopeepay_proxy("http://user:pass@1.2.3.4:8080")
+    assert getattr(settings, "_RUNTIME_SHOPEEPAY_PROXY_URL") == "http://user:pass@1.2.3.4:8080"
+    payment_factory.set_shopeepay_proxy("")
+    assert getattr(settings, "_RUNTIME_SHOPEEPAY_PROXY_URL") == ""
+
+    payment_factory.set_shopeepay_poll_interval(12)
+    assert getattr(settings, "_RUNTIME_SHOPEEPAY_POLL_INTERVAL_SECONDS") == 12
+    payment_factory.set_shopeepay_poll_interval(1)
+    assert getattr(settings, "_RUNTIME_SHOPEEPAY_POLL_INTERVAL_SECONDS") == 5

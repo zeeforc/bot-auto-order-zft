@@ -215,7 +215,16 @@ async def _poller_loop() -> None:
         from app.application.services.factory import get_order_service
 
         while True:
-            interval = max(3, int(getattr(settings, "SHOPEEPAY_POLL_INTERVAL_SECONDS", 7)))
+            interval = max(
+                3,
+                int(
+                    getattr(
+                        settings,
+                        "_RUNTIME_SHOPEEPAY_POLL_INTERVAL_SECONDS",
+                        getattr(settings, "SHOPEEPAY_POLL_INTERVAL_SECONDS", 7),
+                    )
+                ),
+            )
             await asyncio.sleep(interval)
 
             order_service = await get_order_service()

@@ -80,3 +80,8 @@ class DelAllStockStates(StatesGroup):
     waiting_for_product_select = State()
     waiting_for_variant_select = State()
     waiting_for_confirmation = State()
+
+
+class ShopeePayCurlStates(StatesGroup):
+    """FSM untuk /setshopeecurl jika dikirim tanpa argumen."""
+    waiting_for_curl = State()

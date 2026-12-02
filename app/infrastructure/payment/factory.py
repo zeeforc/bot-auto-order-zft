@@ -6,9 +6,10 @@ Supported: "janspayment", "shopeepay_web", "gopay_web", "pakasir", "tripay", "go
 """
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from config import settings
 from .base import PaymentProvider
@@ -76,6 +77,63 @@ def set_shopeepay_cookie(cookie: str) -> None:
     setattr(settings, "_RUNTIME_SHOPEEPAY_COOKIE", cleaned)
     setattr(settings, "SHOPEEPAY_COOKIE", cleaned)
     _persist_env_key("SHOPEEPAY_COOKIE", cleaned)
+
+
+def set_shopeepay_proxy(proxy_url: str) -> None:
+    """Update ShopeePay proxy URL at runtime and persist to .env (empty string disables)."""
+    cleaned = proxy_url.strip()
+    setattr(settings, "_RUNTIME_SHOPEEPAY_PROXY_URL", cleaned)
+    setattr(settings, "SHOPEEPAY_PROXY_URL", cleaned)
+    _persist_env_key("SHOPEEPAY_PROXY_URL", cleaned)
+
+
+def set_shopeepay_poll_interval(seconds: int) -> None:
+    """Update ShopeePay polling interval (seconds) at runtime and persist to .env."""
+    val = max(5, min(int(seconds), 60))
+    setattr(settings, "_RUNTIME_SHOPEEPAY_POLL_INTERVAL_SECONDS", val)
+    setattr(settings, "SHOPEEPAY_POLL_INTERVAL_SECONDS", val)
+    _persist_env_key("SHOPEEPAY_POLL_INTERVAL_SECONDS", str(val))
+
+
+def set_shopeepay_curl_config(parsed: dict[str, Any]) -> list[str]:
+    """Apply parsed Copy-as-cURL values (URL, method, cookie, headers, body) at runtime + .env."""
+    updated: list[str] = []
+
+    url = (parsed.get("url") or "").strip()
+    if url:
+        setattr(settings, "_RUNTIME_SHOPEEPAY_API_URL", url)
+        setattr(settings, "SHOPEEPAY_API_URL", url)
+        _persist_env_key("SHOPEEPAY_API_URL", url)
+        updated.append("API URL")
+
+    method = (parsed.get("method") or "").strip().upper()
+    if method in ("GET", "POST"):
+        setattr(settings, "_RUNTIME_SHOPEEPAY_HTTP_METHOD", method)
+        setattr(settings, "SHOPEEPAY_HTTP_METHOD", method)
+        _persist_env_key("SHOPEEPAY_HTTP_METHOD", method)
+        updated.append(f"Method ({method})")
+
+    cookie = (parsed.get("cookie") or "").strip()
+    if cookie:
+        set_shopeepay_cookie(cookie)
+        updated.append(f"Cookie ({len(cookie)} chars)")
+
+    extra_headers = parsed.get("extra_headers")
+    if isinstance(extra_headers, dict) and extra_headers:
+        headers_json = json.dumps(extra_headers, ensure_ascii=False)
+        setattr(settings, "_RUNTIME_SHOPEEPAY_EXTRA_HEADERS", headers_json)
+        setattr(settings, "SHOPEEPAY_EXTRA_HEADERS", headers_json)
+        _persist_env_key("SHOPEEPAY_EXTRA_HEADERS", headers_json)
+        updated.append(f"Headers ({', '.join(extra_headers.keys())})")
+
+    body = (parsed.get("body") or "").strip()
+    if body:
+        setattr(settings, "_RUNTIME_SHOPEEPAY_REQUEST_BODY", body)
+        setattr(settings, "SHOPEEPAY_REQUEST_BODY", body)
+        _persist_env_key("SHOPEEPAY_REQUEST_BODY", body)
+        updated.append("Request Body + Token")
+
+    return updated
 
 
 def get_janspayment_provider() -> Optional[JansPaymentProvider]:
